@@ -65,13 +65,13 @@ def main() -> int:
             raise RuntimeError(f"environment variable {args.owner_password_env} is empty")
 
     reader = PdfReader(str(args.input_pdf))
-    writer = PdfWriter()
-    for page in reader.pages:
+    writer = PdfWriter(clone_from=reader)  # Preserve destinations, outlines and links.
+    for page in writer.pages:
         if args.watermark:
             width = float(page.mediabox.width)
             height = float(page.mediabox.height)
             page.merge_page(make_watermark(width, height, args.watermark, args.opacity, args.angle), over=True)
-        writer.add_page(page)
+
 
     encrypted = bool(owner_password)
     if encrypted:

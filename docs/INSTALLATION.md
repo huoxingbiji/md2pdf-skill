@@ -20,7 +20,7 @@ cd md2pdf-skill
 npm ci
 ```
 
-需要水印、权限保护或 QA 时继续安装 Python 依赖：
+默认质检、后处理和自动化测试使用 Python，请安装依赖。视觉预览及端到端测试还需提供 Poppler 的 `pdftoppm`。
 
 ```bash
 python -m pip install -r requirements.txt
@@ -83,11 +83,11 @@ node ./convert.mjs input.md output.pdf
 
 ## 5. Python 定位
 
-水印或权限后处理会按以下顺序查找 Python：
+质检与后处理按下列顺序查找并验证依赖，使用首个可用解释器。
 
 1. `MD2PDF_PYTHON`；
 2. Codex 工作区依赖中的 Python；
-3. PATH 中的 `python`。
+3. PATH 中的 `python3`、`python`。
 
 示例：
 
@@ -107,6 +107,8 @@ python scripts/qa_pdf.py output.pdf --out-dir tmp/qa --render none
 
 ## 7. 升级
 
+克隆安装可在技能仓库运行下列命令。复制安装不含 `.git`，请先备份，再从通过回归的同一版本同步文件和依赖，并在目标目录复测。请勿将用户文档放在技能安装目录。
+
 ```bash
 git pull --ff-only
 npm ci
@@ -118,7 +120,8 @@ npm test
 
 ```bash
 git fetch --tags
-git checkout v1.2.0
+git tag --list
+# 选择清单中的正式版本后执行 git switch --detach 版本标签
 npm ci
 ```
 

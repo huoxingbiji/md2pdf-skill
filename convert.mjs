@@ -1,42 +1,21 @@
 #!/usr/bin/env node
 
-/**
- * md2pdf v1.2
- * Markdown -> quality-gated A4 PDF with clickable TOC, syntax highlighting,
- * KaTeX, Mermaid and optional watermarking.
- */
-
-import {
-  copyFileSync,
-  createReadStream,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  statSync,
-  unlinkSync,
-} from 'fs';
+import { realpathSync, existsSync, readFileSync, statSync } from 'node:fs';
+import { createHeadingIdFactory, prepareMarkdown, restoreMathInHtml } from './scripts/markdown.mjs';
+import { selectProfile, pageSettings, layoutCss, layoutPage } from './scripts/layout.mjs';
+import { deliver, sourceSnapshot } from './scripts/delivery.mjs';
 import http from 'http';
 import crypto from 'crypto';
-import { spawnSync } from 'child_process';
 import { createRequire } from 'module';
 import { basename, dirname, extname, join, resolve, sep } from 'path';
 import { fileURLToPath } from 'url';
-import katex from 'katex';
-import hljs from 'highlight.js';
 import { marked } from 'marked';
 import puppeteer from 'puppeteer';
 
 const require = createRequire(import.meta.url);
 const SKILL_DIR = dirname(fileURLToPath(import.meta.url));
-const KATEX_DIST_DIR = dirname(require.resolve('katex'));
-const KATEX_FONTS_DIR = join(KATEX_DIST_DIR, 'fonts');
-const POSTPROCESS_SCRIPT = join(SKILL_DIR, 'scripts', 'postprocess_pdf.py');
 
 const CONFIG = {
-  page: {
-    format: 'A4',
-    margin: { top: '20mm', right: '18mm', bottom: '20mm', left: '18mm' },
-  },
   fonts: {
     body: '"Microsoft YaHei", "PingFang SC", "Noto Sans SC", "Helvetica Neue", Arial, sans-serif',
     code: '"Cascadia Code", "Fira Code", "JetBrains Mono", Consolas, monospace',
@@ -64,93 +43,69 @@ const CONFIG = {
   },
 };
 
+// The switch list, accepted values, defaults and --help share one definition.
+const switches = {
+  profile: ['auto','business','technical','simple'],
+  orientation: ['auto','portrait'],
+  'chapter-pages': false, 'review-dir': '', 'publish-reviewed': '',
+  qa: ['strict','off'], verbose: false,
+  toc: ['off','on','auto'], highlight: ['auto','off'], math: ['auto','off'],
+  'repair-markdown': ['safe','off'], diagram: ['auto','normal','full-page'],
+  'date-folder': false, watermark: '', 'watermark-opacity': 0.12,
+  'watermark-angle': -35, 'owner-password-env': '', 'header-footer': ['on','off'],
+};
+const keyFor = name => name.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase());
+
 function printUsage() {
-  console.log(`用法：node convert.mjs <input.md> [output.pdf] [options]
-
-选项：
-  --toc off|on|auto
-  --highlight auto|off
-  --math auto|off
-  --repair-markdown safe|off
-  --diagram auto|normal|full-page
-  --date-folder
-  --watermark <text>
-  --watermark-opacity <0..1>
-  --watermark-angle <-180..180>
-  --owner-password-env <environment-variable-name>
-  --header-footer on|off
-  --help`);
-}
-
-function takeOptionValue(argv, index, inlineValue, optionName) {
-  if (inlineValue !== undefined) return { value: inlineValue, nextIndex: index };
-  if (index + 1 >= argv.length || argv[index + 1].startsWith('--')) {
-    throw new Error(`${optionName} 缺少参数`);
+  console.log('用法：node convert.mjs <input.md> [output.pdf] [options]');
+  for (const [name, spec] of Object.entries(switches)) {
+    const value = Array.isArray(spec) ? spec.join('|') : spec === false ? '' : '<value>';
+    console.log('  --' + name + ' ' + value);
   }
-  return { value: argv[index + 1], nextIndex: index + 1 };
+  console.log('用 --review-dir 生成预览，复核后用 --publish-reviewed 指定预览目录交付。');
 }
 
 function parseArgs(argv) {
-  const options = {
-    toc: 'off',
-    highlight: 'auto',
-    math: 'auto',
-    repairMarkdown: 'safe',
-    diagram: 'auto',
-    dateFolder: false,
-    watermark: '',
-    watermarkOpacity: 0.12,
-    watermarkAngle: -35,
-    ownerPasswordEnv: '',
-    headerFooter: 'on',
-  };
+  const options = Object.fromEntries(Object.entries(switches)
+    .map(([name, spec]) => [keyFor(name), Array.isArray(spec) ? spec[0] : spec]));
   const positional = [];
-
-  for (let i = 0; i < argv.length; i += 1) {
+  for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (!arg.startsWith('--')) {
       positional.push(arg);
       continue;
     }
     if (arg === '--help') return { help: true, positional, options };
-    if (arg === '--date-folder') {
-      options.dateFolder = true;
+    const eq = arg.indexOf('=');
+    const name = arg.slice(2, eq < 0 ? undefined : eq);
+    if (!Object.hasOwn(switches, name)) throw new Error('未知选项：--' + name);
+    const spec = switches[name];
+    if (spec === false) {
+      if (eq >= 0) throw new Error('--' + name + ' 无需参数');
+      options[keyFor(name)] = true;
       continue;
     }
-
-    const equalAt = arg.indexOf('=');
-    const name = equalAt >= 0 ? arg.slice(0, equalAt) : arg;
-    const inlineValue = equalAt >= 0 ? arg.slice(equalAt + 1) : undefined;
-    const { value, nextIndex } = takeOptionValue(argv, i, inlineValue, name);
-    i = nextIndex;
-
-    switch (name) {
-      case '--toc': options.toc = value; break;
-      case '--highlight': options.highlight = value; break;
-      case '--math': options.math = value; break;
-      case '--repair-markdown': options.repairMarkdown = value; break;
-      case '--diagram': options.diagram = value; break;
-      case '--watermark': options.watermark = value; break;
-      case '--watermark-opacity': options.watermarkOpacity = Number(value); break;
-      case '--watermark-angle': options.watermarkAngle = Number(value); break;
-      case '--owner-password-env': options.ownerPasswordEnv = value; break;
-      case '--header-footer': options.headerFooter = value; break;
-      default: throw new Error(`未知选项：${name}`);
+    const value = eq >= 0 ? arg.slice(eq + 1) : argv[++i];
+    if (value == null || value.startsWith('--')) throw new Error('--' + name + ' 缺少参数');
+    if (!value.trim()) throw new Error('--' + name + ' 参数不能为空');
+    if (Array.isArray(spec) && !spec.includes(value)) {
+      throw new Error('--' + name + ' 必须是 ' + spec.join('、'));
     }
+    options[keyFor(name)] = typeof spec === 'number' ? Number(value) : value;
   }
-
-  if (!['off', 'on', 'auto'].includes(options.toc)) throw new Error('--toc 必须是 off、on 或 auto');
-  if (!['auto', 'off'].includes(options.highlight)) throw new Error('--highlight 必须是 auto 或 off');
-  if (!['auto', 'off'].includes(options.math)) throw new Error('--math 必须是 auto 或 off');
-  if (!['safe', 'off'].includes(options.repairMarkdown)) throw new Error('--repair-markdown 必须是 safe 或 off');
-  if (!['auto', 'normal', 'full-page'].includes(options.diagram)) throw new Error('--diagram 必须是 auto、normal 或 full-page');
-  if (!['on', 'off'].includes(options.headerFooter)) throw new Error('--header-footer 必须是 on 或 off');
+  if (options.reviewDir && (options.publishReviewed || options.qa === 'off')) {
+    throw new Error('--review-dir 不能和 --publish-reviewed 或 --qa off 同用');
+  }
   if (!Number.isFinite(options.watermarkOpacity) || options.watermarkOpacity < 0 || options.watermarkOpacity > 1) {
     throw new Error('--watermark-opacity 必须在 0 到 1 之间');
   }
   if (!Number.isFinite(options.watermarkAngle) || options.watermarkAngle < -180 || options.watermarkAngle > 180) {
     throw new Error('--watermark-angle 必须在 -180 到 180 之间');
   }
+  if (options.publishReviewed && (options.watermark || options.ownerPasswordEnv || options.qa === 'off')) {
+    throw new Error('交付已复核文件时不能再指定水印、保护或跳过质检');
+  }
+  if (positional.some(arg => !arg.trim())) throw new Error('输入和输出路径不能为空');
   if (positional.length > 2) throw new Error('位置参数过多');
   return { help: false, positional, options };
 }
@@ -164,10 +119,6 @@ function escapeHtml(value) {
     .replace(/'/g, '&#039;');
 }
 
-function escapeRegExp(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
 function todayLocal() {
   const now = new Date();
   const y = now.getFullYear();
@@ -176,308 +127,8 @@ function todayLocal() {
   return `${y}-${m}-${d}`;
 }
 
-function protectFencedBlocks(markdown) {
-  const lines = markdown.split(/\r?\n/);
-  const output = [];
-  const blocks = [];
-  let i = 0;
-
-  while (i < lines.length) {
-    const opening = lines[i].match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-    if (!opening) {
-      output.push(lines[i]);
-      i += 1;
-      continue;
-    }
-
-    const marker = opening[1];
-    const markerChar = marker[0];
-    const minimumLength = marker.length;
-    const closingPattern = new RegExp(`^ {0,3}${escapeRegExp(markerChar)}{${minimumLength},}[ \\t]*$`);
-    const startLine = i + 1;
-    const blockLines = [lines[i]];
-    i += 1;
-    let closed = false;
-    while (i < lines.length) {
-      blockLines.push(lines[i]);
-      if (closingPattern.test(lines[i])) {
-        closed = true;
-        i += 1;
-        break;
-      }
-      i += 1;
-    }
-    if (!closed) throw new Error(`第 ${startLine} 行开始的代码围栏未闭合`);
-    const token = `MD2PDFFENCEDBLOCK${blocks.length}TOKEN`;
-    blocks.push({ token, value: blockLines.join('\n') });
-    output.push(token);
-  }
-
-  return { text: output.join('\n'), blocks };
-}
-
-function protectInlineCode(markdown) {
-  const spans = [];
-  const text = markdown.replace(/(`+)([^\r\n]*?)\1/g, (match) => {
-    const token = `MD2PDFINLINECODE${spans.length}TOKEN`;
-    spans.push({ token, value: match });
-    return token;
-  });
-  return { text, spans };
-}
-
-function restoreProtected(markdown, inlineSpans, fencedBlocks) {
-  let result = markdown;
-  for (const span of inlineSpans) result = result.split(span.token).join(span.value);
-  for (const block of fencedBlocks) result = result.split(block.token).join(block.value);
-  return result;
-}
-
-function safeRepairStrongSpacing(markdown) {
-  const changedLines = [];
-  const lines = markdown.split('\n').map((line, index) => {
-    const repaired = line
-      .replace(/\*\*[ \t]+([^*\r\n]+?)[ \t]*\*\*/g, '**$1**')
-      .replace(/\*\*([^*\r\n]+?)[ \t]+\*\*/g, '**$1**')
-      .replace(/(\*\*[^*\r\n]*[，。！？；：、,.!?;:]\*\*)(?=\S)/g, '$1 ');
-    if (repaired !== line) changedLines.push(index + 1);
-    return repaired;
-  });
-  return { text: lines.join('\n'), changedLines };
-}
-
-function looksLikeInlineMath(expression) {
-  const value = expression.trim();
-  if (!value || value !== expression) return false;
-  if (/\\|[_^{}=<>+*/]|\\(?:frac|sum|prod|text|mathrm|operatorname|min|max)/.test(value)) return true;
-  if (/^[A-Za-z][A-Za-z0-9,]*$/.test(value) && value.length <= 12) return true;
-  if (/^[A-Za-z0-9]+\s*[+\-×÷=<>]\s*[A-Za-z0-9]+$/.test(value)) return true;
-  return false;
-}
-
-function renderMathTokens(markdown, enabled) {
-  if (!enabled) return { text: markdown, replacements: [], displayCount: 0, inlineCount: 0 };
-  const delimiterCount = (markdown.match(/\$\$/g) || []).length;
-  if (delimiterCount % 2 !== 0) throw new Error('检测到未配对的 $$ 数学公式分隔符');
-
-  const replacements = [];
-  let displayCount = 0;
-  let inlineCount = 0;
-  const randomPart = crypto.randomBytes(6).toString('hex').toUpperCase();
-
-  let text = markdown.replace(/\$\$([\s\S]*?)\$\$/g, (_match, expression) => {
-    const source = expression.trim();
-    let html;
-    try {
-      html = katex.renderToString(source, {
-        displayMode: true,
-        throwOnError: true,
-        strict: 'ignore',
-        trust: false,
-        output: 'htmlAndMathml',
-      });
-    } catch (error) {
-      throw new Error(`KaTeX 块公式解析失败：${source.slice(0, 160)}\n${error.message}`);
-    }
-    const token = `MD2PDFMATHBLOCK${randomPart}${replacements.length}TOKEN`;
-    replacements.push({ token, html: `<div class="math-block">${html}</div>`, display: true });
-    displayCount += 1;
-    return `\n${token}\n`;
-  });
-
-  text = text.replace(/(^|[^\\$])\$([^\r\n$]+?)\$/g, (match, prefix, expression) => {
-    if (!looksLikeInlineMath(expression)) return match;
-    let html;
-    try {
-      html = katex.renderToString(expression, {
-        displayMode: false,
-        throwOnError: true,
-        strict: 'ignore',
-        trust: false,
-        output: 'htmlAndMathml',
-      });
-    } catch (error) {
-      throw new Error(`KaTeX 行内公式解析失败：${expression.slice(0, 160)}\n${error.message}`);
-    }
-    const token = `MD2PDFMATHINLINE${randomPart}${replacements.length}TOKEN`;
-    replacements.push({ token, html: `<span class="math-inline">${html}</span>`, display: false });
-    inlineCount += 1;
-    return `${prefix}${token}`;
-  });
-
-  return { text, replacements, displayCount, inlineCount };
-}
-
-function restoreMathInHtml(html, replacements) {
-  let result = html;
-  for (const replacement of replacements) {
-    if (replacement.display) {
-      const wrapped = new RegExp(`<p>\\s*${escapeRegExp(replacement.token)}\\s*<\\/p>`, 'g');
-      result = result.replace(wrapped, replacement.html);
-    }
-    result = result.split(replacement.token).join(replacement.html);
-  }
-  return result;
-}
-
-function plainHeadingText(value) {
-  return String(value)
-    .replace(/!\[([^\]]*)\]\([^\)]*\)/g, '$1')
-    .replace(/\[([^\]]+)\]\([^\)]*\)/g, '$1')
-    .replace(/<[^>]+>/g, '')
-    .replace(/\*\*|__|~~|`/g, '')
-    .replace(/\\([\\`*_[\]{}()#+\-.!])/g, '$1')
-    .trim();
-}
-
-function extractHeadings(markdown) {
-  return marked.lexer(markdown, { gfm: true })
-    .filter((token) => token.type === 'heading')
-    .map((token) => ({
-      level: token.depth,
-      rawText: token.text,
-      text: plainHeadingText(token.text),
-    }));
-}
-
-function hasTableOfContents(markdown) {
-  return extractHeadings(markdown).some(
-    (heading) => heading.level <= 3 && /^(目录|Table of Contents|TOC)$/i.test(heading.text),
-  );
-}
-
-function createHeadingIdFactory() {
-  const seen = new Map();
-  return (value) => {
-    const normalized = plainHeadingText(value)
-      .normalize('NFKC')
-      .toLowerCase()
-      .replace(/&(?:[a-z0-9]+|#\d+|#x[a-f0-9]+);/gi, ' ')
-      .replace(/[^\p{L}\p{N}\s_-]/gu, '')
-      .trim()
-      .replace(/[\s_]+/g, '-')
-      .replace(/-+/g, '-') || 'section';
-    const occurrence = (seen.get(normalized) || 0) + 1;
-    seen.set(normalized, occurrence);
-    return occurrence === 1 ? normalized : `${normalized}-${occurrence}`;
-  };
-}
-
-function assignHeadingIds(headings) {
-  const nextId = createHeadingIdFactory();
-  return headings.map((heading) => ({ ...heading, id: nextId(heading.text) }));
-}
-
-function escapeMarkdownLinkText(value) {
-  return value.replace(/([\\\[\]])/g, '\\$1');
-}
-
-function generateTocItems(headings, generatedTocIndex) {
-  let skippedDocumentTitle = false;
-  return headings
-    .filter((heading, index) => {
-      if (index === generatedTocIndex || heading.level > 3) return false;
-      if (!skippedDocumentTitle && heading.level === 1) {
-        skippedDocumentTitle = true;
-        return false;
-      }
-      return true;
-    })
-    .map((heading) => {
-      const indent = '  '.repeat(Math.max(0, heading.level - 2));
-      const label = escapeMarkdownLinkText(heading.text);
-      return `${indent}- [${label}](#${encodeURIComponent(heading.id)})`;
-    })
-    .join('\n');
-}
-
-function insertToc(markdown, toc) {
-  const lines = markdown.split(/\r?\n/);
-  const firstHeading = lines.findIndex((line) => /^#\s+/.test(line));
-  let insertAt = firstHeading >= 0 ? firstHeading + 1 : 0;
-  while (insertAt < lines.length && (lines[insertAt].trim() === '' || /^>/.test(lines[insertAt]))) insertAt += 1;
-  lines.splice(insertAt, 0, '', toc, '');
-  return lines.join('\n');
-}
-
-function extractTitle(markdown, inputPath) {
-  const heading = extractHeadings(markdown).find((item) => item.level === 1);
-  if (heading) return heading.text;
-  return basename(inputPath, extname(inputPath));
-}
-
-function prepareMarkdown(source, options) {
-  let markdown = source;
-  const sourceHeadings = extractHeadings(markdown);
-  const lineCount = markdown.split(/\r?\n/).length;
-  const tocPresent = hasTableOfContents(markdown);
-  const shouldAddToc = options.toc === 'on' || (options.toc === 'auto' && lineCount > 500 && !tocPresent);
-  const tocAdded = shouldAddToc && !tocPresent;
-  let headingRenderQueue;
-  let tocLinkCount = 0;
-  if (tocAdded) {
-    const tocItemsToken = `MD2PDFTOCITEMS${crypto.randomBytes(6).toString('hex').toUpperCase()}TOKEN`;
-    markdown = insertToc(markdown, `## 目录\n\n${tocItemsToken}\n\n---\n`);
-    headingRenderQueue = assignHeadingIds(extractHeadings(markdown));
-    const generatedTocIndex = headingRenderQueue.findIndex(
-      (heading) => heading.level === 2 && heading.text === '目录',
-    );
-    if (generatedTocIndex < 0) throw new Error('无法定位临时生成的目录标题');
-    headingRenderQueue[generatedTocIndex].id = 'md2pdf-toc';
-    const tocItems = generateTocItems(headingRenderQueue, generatedTocIndex);
-    tocLinkCount = tocItems ? tocItems.split('\n').filter((line) => /\]\(#/.test(line)).length : 0;
-    markdown = markdown.replace(tocItemsToken, tocItems || '- 暂无可列出的章节');
-  } else {
-    headingRenderQueue = assignHeadingIds(sourceHeadings);
-  }
-
-  const protectedFences = protectFencedBlocks(markdown);
-  const protectedInline = protectInlineCode(protectedFences.text);
-  let editable = protectedInline.text;
-  let repairLines = [];
-  if (options.repairMarkdown === 'safe') {
-    const repaired = safeRepairStrongSpacing(editable);
-    editable = repaired.text;
-    repairLines = repaired.changedLines;
-  }
-
-  const remainingStrongSpacing = editable
-    .split('\n')
-    .map((line, index) => {
-      const markers = Array.from(line.matchAll(/\*\*/g));
-      if (markers.length % 2 !== 0) return index + 1;
-      for (let marker = 0; marker < markers.length; marker += 2) {
-        const inner = line.slice(markers[marker].index + 2, markers[marker + 1].index);
-        if (/^[ \t]|[ \t]$/.test(inner)) return index + 1;
-      }
-      return null;
-    })
-    .filter(Boolean);
-  const math = renderMathTokens(editable, options.math === 'auto');
-  const restored = restoreProtected(math.text, protectedInline.spans, protectedFences.blocks);
-
-  return {
-    markdown: restored,
-    mathReplacements: math.replacements,
-    stats: {
-      lineCount,
-      headingCount: sourceHeadings.length,
-      fencedBlockCount: protectedFences.blocks.length,
-      mermaidCount: protectedFences.blocks.filter((block) => /^ {0,3}`{3,}\s*mermaid\b|^ {0,3}~{3,}\s*mermaid\b/i.test(block.value)).length,
-      displayMathCount: math.displayCount,
-      inlineMathCount: math.inlineCount,
-      tocAdded,
-      tocPresent: tocPresent || shouldAddToc,
-      tocLinkCount,
-      repairCount: repairLines.length,
-      repairLines,
-      remainingStrongSpacing,
-    },
-    headingRenderQueue,
-  };
-}
-
 function loadKatexCss() {
+  const KATEX_DIST_DIR = dirname(require.resolve('katex'));
   const cssPath = join(KATEX_DIST_DIR, 'katex.min.css');
   return readFileSync(cssPath, 'utf8').replace(
     /url\(fonts\/([^\)]+)\)/g,
@@ -522,6 +173,7 @@ function highlightCode(text, requestedLanguage, enabled) {
   const plain = { html: escapeHtml(text), language: requestedLanguage || 'text', highlighted: false, autoDetected: false };
   if (!enabled) return plain;
 
+  const hljs = require('highlight.js');
   const normalized = normalizeLanguage(requestedLanguage);
   if (normalized) {
     if (!hljs.getLanguage(normalized)) return { ...plain, unknownLanguage: requestedLanguage };
@@ -539,7 +191,7 @@ function highlightCode(text, requestedLanguage, enabled) {
 function generateHtml(prepared, title, options, nonce) {
   const renderer = new marked.Renderer();
   const headingQueue = prepared.headingRenderQueue.slice();
-  const fallbackHeadingId = createHeadingIdFactory();
+  const fallbackHeadingId = createHeadingIdFactory(headingQueue.map(h => h.id));
   const highlightStats = {
     codeBlockCount: 0,
     highlightedCodeBlocks: 0,
@@ -582,18 +234,17 @@ function generateHtml(prepared, title, options, nonce) {
 
   let htmlBody = marked.parse(prepared.markdown, { renderer, gfm: true, breaks: false });
   htmlBody = restoreMathInHtml(htmlBody, prepared.mathReplacements);
-  const mermaidJs = readFileSync(join(SKILL_DIR, 'mermaid.min.js'), 'utf8');
-  const katexCss = loadKatexCss();
+  const mermaidJs = prepared.stats.mermaidCount ? readFileSync(join(SKILL_DIR, 'mermaid.min.js'), 'utf8') : '';
+  const katexCss = prepared.mathReplacements.length ? loadKatexCss() : '';
 
   const html = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
+  <title>${escapeHtml(title)}</title>
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'nonce-${nonce}'">
   <style>${katexCss}</style>
   <style>
-    @page { size: A4; margin: 20mm 18mm; }
-    @page md2pdf-landscape { size: A4 landscape; margin: 18mm 16mm; }
     * { box-sizing: border-box; }
     * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
     html, body { width: 100%; }
@@ -710,12 +361,21 @@ function generateHtml(prepared, title, options, nonce) {
       color: #991b1b; border: 2px solid #dc2626; background: #fef2f2;
       padding: 12px; white-space: pre-wrap;
     }
+    ${layoutCss(options.profile)}
+    ${options.chapterPages ? `
+      body > h2.md2-chapter:first-of-type { break-before: auto; }
+      body > hr:has(+h2) { margin: 4px 0; border: none; height: 0; }
+      body { font-size: 10.65pt; line-height: 1.6; }
+      p { margin: 6px 0; }
+      blockquote { margin: 7px 0; padding: 6px 12px; }
+      blockquote p { margin: 3px 0; }
+    ` : ''}
   </style>
 </head>
 <body>
 ${htmlBody}
 
-<script nonce="${nonce}">${mermaidJs}</script>
+${mermaidJs ? `<script nonce="${nonce}">${mermaidJs}</script>
 <script nonce="${nonce}">
   mermaid.initialize({
     startOnLoad: false,
@@ -748,6 +408,7 @@ ${htmlBody}
     state.mermaidCount = diagrams.length;
     for (let index = 0; index < diagrams.length; index += 1) {
       const diagram = diagrams[index];
+      diagram.__md2Source = diagram.textContent;
       try {
         if (typeof mermaid.run === 'function') {
           await mermaid.run({ nodes: [diagram], suppressErrors: false });
@@ -758,20 +419,6 @@ ${htmlBody}
         if (!svg) throw new Error('Mermaid 未生成 SVG');
         state.svgCount += 1;
 
-        const viewBox = svg.viewBox && svg.viewBox.baseVal;
-        const width = viewBox && viewBox.width ? viewBox.width : svg.getBoundingClientRect().width;
-        const height = viewBox && viewBox.height ? viewBox.height : svg.getBoundingClientRect().height;
-        const nodeCount = diagram.querySelectorAll('.node, .actor, .stateGroup, .cluster').length;
-        const requested = diagram.dataset.layout || 'auto';
-        const globalMode = ${JSON.stringify(options.diagram)};
-        const fullPage = requested === 'full-page' || globalMode === 'full-page' || (
-          requested !== 'normal' && globalMode === 'auto' &&
-          (nodeCount >= 14 || width >= 900 || height >= 600 || (height > 0 && width / height >= 1.65))
-        );
-        if (fullPage) {
-          diagram.classList.add('mermaid-full-page');
-          if (height > 0 && width / height >= 1.35) diagram.classList.add('mermaid-landscape');
-        }
       } catch (error) {
         state.errors.push('图表 ' + (index + 1) + ': ' + (error && error.message ? error.message : String(error)));
         diagram.classList.add('mermaid-render-error');
@@ -780,6 +427,7 @@ ${htmlBody}
     state.done = true;
   })();
 </script>
+` : ''}
 </body>
 </html>`;
   return { html, highlightStats };
@@ -804,56 +452,44 @@ function pathInside(root, candidate) {
   return candidateResolved === rootResolved || candidateResolved.startsWith(`${rootResolved}${sep}`);
 }
 
-function sendFile(res, root, relativePath) {
-  const candidate = resolve(root, relativePath);
-  if (!pathInside(root, candidate) || !existsSync(candidate) || !statSync(candidate).isFile()) {
+function sendFile(res, root, relativePath, resources) {
+  try {
+    const candidate = resolve(root, relativePath);
+    const type = MIME_TYPES[extname(candidate).toLowerCase()];
+    if (!type || !pathInside(root, candidate) || !pathInside(realpathSync(root), realpathSync(candidate))) {
+      res.writeHead(404); res.end(); return;
+    }
+    const data = readFileSync(candidate);
+    if (resources) resources.set(candidate, crypto.createHash('sha256').update(data).digest('hex'));
+    res.writeHead(200, { 'Content-Type': type });
+    res.end(data);
+  } catch {
     res.writeHead(404);
-    res.end('Not found');
-    return;
+    res.end();
   }
-  res.writeHead(200, { 'Content-Type': MIME_TYPES[extname(candidate).toLowerCase()] || 'application/octet-stream' });
-  createReadStream(candidate).pipe(res);
 }
 
-async function startServer(html, documentRoot) {
+async function startServer(html, documentRoot, resources) {
   const server = http.createServer((req, res) => {
-    const requestUrl = new URL(req.url || '/', 'http://127.0.0.1');
-    const pathname = decodeURIComponent(requestUrl.pathname);
+    let pathname;
+    try { pathname = decodeURIComponent(new URL(req.url || '/', 'http://127.0.0.1').pathname); }
+    catch { res.writeHead(400); res.end(); return; }
     if (pathname === '/' || pathname === '/index.html') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(html);
       return;
     }
     if (pathname.startsWith('/__katex/fonts/')) {
-      sendFile(res, KATEX_FONTS_DIR, pathname.slice('/__katex/fonts/'.length));
+      sendFile(res, join(dirname(require.resolve('katex')), 'fonts'), pathname.slice('/__katex/fonts/'.length));
       return;
     }
-    sendFile(res, documentRoot, pathname.replace(/^\/+/, ''));
+    sendFile(res, documentRoot, pathname.replace(/^\/+/, ''), resources);
   });
   await new Promise((resolvePromise, rejectPromise) => {
     server.once('error', rejectPromise);
     server.listen(0, '127.0.0.1', resolvePromise);
   });
   return server;
-}
-
-function findPython() {
-  const candidates = [];
-  if (process.env.MD2PDF_PYTHON) candidates.push(process.env.MD2PDF_PYTHON);
-  if (process.env.USERPROFILE) {
-    candidates.push(join(
-      process.env.USERPROFILE,
-      '.cache', 'codex-runtimes', 'codex-primary-runtime',
-      'dependencies', 'python', 'python.exe',
-    ));
-  }
-  candidates.push('python');
-  for (const candidate of candidates) {
-    if (candidate.includes(sep) && !existsSync(candidate)) continue;
-    const check = spawnSync(candidate, ['--version'], { encoding: 'utf8', windowsHide: true });
-    if (!check.error && check.status === 0) return candidate;
-  }
-  throw new Error('水印/加密需要 Python，但未找到可用解释器；可通过 MD2PDF_PYTHON 指定');
 }
 
 function findBrowserExecutable() {
@@ -885,257 +521,136 @@ function findBrowserExecutable() {
   return executable;
 }
 
-function postprocessPdf(inputPath, outputPath, options) {
-  const needsPostprocess = Boolean(options.watermark || options.ownerPasswordEnv);
-  if (!needsPostprocess) return;
-  if (!existsSync(POSTPROCESS_SCRIPT)) throw new Error(`缺少后处理脚本：${POSTPROCESS_SCRIPT}`);
-  if (options.ownerPasswordEnv && !process.env[options.ownerPasswordEnv]) {
-    throw new Error(`环境变量 ${options.ownerPasswordEnv} 未设置，无法应用所有者密码`);
+// Runs in Chromium after print styles, fonts and local assets have settled.
+function collectManifest(wholeTables, tocLinkCount) {
+  const all = selector => Array.from(document.querySelectorAll(selector));
+  const tables = all('table');
+  const links = all('a[href]').filter(a => !a.closest('.mermaid'));
+  const textBlocks = [];
+  for (const node of all('p,h1,h2,h3,h4,h5,h6,th,td,li')) {
+    if (!node.getClientRects().length || node.closest('.mermaid,.katex,pre')) continue;
+    // Nested lists and multi-paragraph cells must not double-count numbers.
+    const copy = node.cloneNode(true);
+    for (const child of copy.querySelectorAll('ul,ol,p,table,.katex,.mermaid,br')) child.replaceWith(' ');
+    const text = copy.textContent.trim();
+    if (!text) continue;
+    const table = node.closest('table');
+    textBlocks.push({ kind: node.matches('th,td') ? 'cell' : node.matches('li,p') ? node.localName : 'heading',
+      text, table: table ? tables.indexOf(table) : null });
   }
-  const args = [POSTPROCESS_SCRIPT, inputPath, outputPath];
-  if (options.watermark) args.push('--watermark', options.watermark);
-  args.push('--opacity', String(options.watermarkOpacity));
-  args.push('--angle', String(options.watermarkAngle));
-  if (options.ownerPasswordEnv) args.push('--owner-password-env', options.ownerPasswordEnv);
-  const result = spawnSync(findPython(), args, {
-    encoding: 'utf8',
-    env: process.env,
-    windowsHide: true,
-    maxBuffer: 10 * 1024 * 1024,
-  });
-  if (result.status !== 0) {
-    throw new Error(`PDF 水印/加密失败：${result.stderr || result.stdout || result.error || 'unknown error'}`);
+  const broken = [];
+  for (const anchor of links) {
+    const href = anchor.getAttribute('href');
+    if (!href.startsWith('#')) continue;
+    try { if (!document.getElementById(decodeURIComponent(href.slice(1)))) broken.push(href); }
+    catch { broken.push(href); }
   }
-  if (result.stdout.trim()) console.log(result.stdout.trim());
+  if (broken.length) throw new Error('文内链接目标不存在：' + broken.join(', '));
+  const diagrams = all('.mermaid');
+  const invalid = diagrams.filter(el => !el.querySelector('svg'));
+  if (invalid.length) throw new Error('未生成全部 Mermaid 图');
+  return {
+    textBlocks, wholeTables, tocLinkCount,
+    externalLinks: links.map(a => a.getAttribute('href')).filter(href => /^https?:\/\//i.test(href)),
+    codeLiterals: all('code').map(el => el.textContent),
+    tableRows: tables.map(table => table.rows.length),
+    imageCount: document.images.length,
+    mermaidCount: diagrams.length,
+    highlighted: all('pre.code-highlighted').length,
+  };
 }
 
-function finalizePdf(tempPath, outputPath) {
-  try {
-    copyFileSync(tempPath, outputPath);
-    return { path: outputPath, fallback: false };
-  } catch (error) {
-    if (!existsSync(outputPath)) throw error;
-    const fallback = outputPath.replace(/\.pdf$/i, '_new.pdf');
-    copyFileSync(tempPath, fallback);
-    return { path: fallback, fallback: true, warning: `目标文件被占用，已回退到 ${fallback}` };
-  }
-}
-
-async function generatePdf(html, inputPath, outputPath, title, options, expectedStats) {
-  mkdirSync(dirname(outputPath), { recursive: true });
-  const server = await startServer(html, dirname(inputPath));
-  const port = server.address().port;
-  const allowedOrigin = `http://127.0.0.1:${port}`;
-  const suffix = crypto.randomBytes(6).toString('hex');
-  const tempPdf = join(dirname(outputPath), `.${basename(outputPath, '.pdf')}.${suffix}.tmp.pdf`);
-  const processedPdf = join(dirname(outputPath), `.${basename(outputPath, '.pdf')}.${suffix}.post.pdf`);
+async function generatePdf(generated, inputPath, path, title, options, stats) {
+  const { profile, diagram, orientation, chapterPages } = options;
+  const margins = pageSettings(profile);
+  const width = Math.floor((210 - margins.left - margins.right) * 96 / 25.4);
+  const height = Math.floor((297 - margins.top - margins.bottom) * 96 / 25.4);
+  const assets = new Map();
+  const server = await startServer(generated.html, dirname(inputPath), assets);
+  const origin = 'http://127.0.0.1:' + server.address().port;
   let browser;
-
   try {
     browser = await puppeteer.launch({
-      headless: true,
-      executablePath: findBrowserExecutable(),
-      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--font-render-hinting=none'],
+      headless: true, executablePath: findBrowserExecutable(),
+      args: ['--disable-dev-shm-usage', '--font-render-hinting=none',
+        ...(process.platform === 'linux' && (process.env.CI || process.getuid?.() === 0)
+          ? ['--no-sandbox', '--disable-setuid-sandbox'] : [])],
     });
     const page = await browser.newPage();
-    await page.setViewport({ width: 1200, height: 900, deviceScaleFactor: 1 });
+    await page.setViewport({ width, height, deviceScaleFactor: 1 });
+    await page.emulateMediaType('print');
     await page.setRequestInterception(true);
-    page.on('request', (request) => {
+    page.on('request', request => {
       const url = request.url();
-      if (url.startsWith(allowedOrigin) || url.startsWith('data:') || url === 'about:blank') request.continue();
+      if (url.startsWith(origin + '/') || url.startsWith('data:') || url === 'about:blank') request.continue();
       else request.abort('blockedbyclient');
     });
-    await page.goto(`${allowedOrigin}/`, { waitUntil: 'networkidle0', timeout: 60000 });
-    await page.waitForFunction(() => window.__MD2PDF_RENDER_STATE__?.done === true, { timeout: 45000 });
+    await page.goto(origin + '/', { waitUntil: 'domcontentloaded', timeout: 60000 });
+    if (stats.mermaidCount) {
+      await page.waitForFunction(() => window.__MD2PDF_RENDER_STATE__?.done === true, { timeout: 45000 });
+      const state = await page.evaluate(() => window.__MD2PDF_RENDER_STATE__);
+      if (state.errors.length) throw new Error('Mermaid 渲染失败：' + state.errors.join('\n'));
+      if (state.svgCount !== stats.mermaidCount) throw new Error('Mermaid SVG 数量与原文不符');
+    }
     await page.evaluate(async () => {
-      await document.fonts.ready;
-      await Promise.all(Array.from(document.images).map((image) => {
-        if (image.complete) return Promise.resolve();
-        return new Promise((resolvePromise) => {
-          image.addEventListener('load', resolvePromise, { once: true });
-          image.addEventListener('error', resolvePromise, { once: true });
-        });
-      }));
+      await Promise.all([document.fonts.ready, ...Array.from(document.images, async image => {
+        image.loading = 'eager';
+        try { await image.decode(); }
+        catch { throw new Error('图片加载失败：' + (image.getAttribute('src') || '').slice(0, 160)); }
+      })]);
     });
-
-    const diagnostics = await page.evaluate(() => {
-      const state = window.__MD2PDF_RENDER_STATE__;
-      const brokenImages = Array.from(document.images)
-        .filter((image) => !image.complete || image.naturalWidth === 0)
-        .map((image) => image.getAttribute('src'));
-      const internalLinks = Array.from(document.querySelectorAll('a[href^="#"]'));
-      const brokenInternalLinks = internalLinks
-        .map((link) => link.getAttribute('href') || '')
-        .filter((href) => {
-          try {
-            return !document.getElementById(decodeURIComponent(href.slice(1)));
-          } catch {
-            return true;
-          }
-        });
-      const highlightedCodeBlocks = document.querySelectorAll('pre.code-highlighted').length;
-      const highlightTokenCount = document.querySelectorAll('pre.code-highlighted code.hljs span[class*="hljs-"]').length;
-      const contentPageHeight = (297 - 40) * (96 / 25.4);
-      for (const element of document.querySelectorAll('table, pre, blockquote')) {
-        if (element.getBoundingClientRect().height <= contentPageHeight * 0.48) element.classList.add('keep-together');
-      }
-      for (const paragraph of document.querySelectorAll('p')) {
-        const text = (paragraph.textContent || '').trim();
-        if (text.length <= 20 && /[：:]$/.test(text) && paragraph.nextElementSibling) {
-          paragraph.classList.add('keep-with-next');
-        }
-      }
-      const overflow = Array.from(document.querySelectorAll('body *'))
-        .filter((element) => {
-          if (element.closest('.katex')) return false;
-          if (['SVG', 'PATH', 'G', 'SPAN', 'MATH', 'SEMANTICS', 'ANNOTATION'].includes(element.tagName)) return false;
-          return element.scrollWidth > element.clientWidth + 3 && getComputedStyle(element).overflowX === 'visible';
-        })
-        .slice(0, 20)
-        .map((element) => ({ tag: element.tagName, text: (element.textContent || '').trim().slice(0, 100) }));
-      return {
-        ...state,
-        brokenImages,
-        internalLinkCount: internalLinks.length,
-        brokenInternalLinks,
-        highlightedCodeBlocks,
-        highlightTokenCount,
-        overflow,
-      };
-    });
-
-    if (diagnostics.errors.length) throw new Error(`Mermaid 渲染失败：\n${diagnostics.errors.join('\n')}`);
-    if (diagnostics.svgCount !== expectedStats.mermaidCount) {
-      throw new Error(`Mermaid SVG 数量不一致：${diagnostics.svgCount}/${expectedStats.mermaidCount}`);
-    }
-    if (diagnostics.brokenImages.length) {
-      throw new Error(`图片加载失败：${diagnostics.brokenImages.join(', ')}`);
-    }
-    if (diagnostics.brokenInternalLinks.length) {
-      throw new Error(`目录或文内链接目标不存在：${diagnostics.brokenInternalLinks.join(', ')}`);
-    }
-    if (expectedStats.tocAdded && diagnostics.internalLinkCount < expectedStats.tocLinkCount) {
-      throw new Error(`目录链接数量不一致：${diagnostics.internalLinkCount}/${expectedStats.tocLinkCount}`);
-    }
-    if (diagnostics.highlightedCodeBlocks !== expectedStats.highlightedCodeBlocks) {
-      throw new Error(`代码高亮块数量不一致：${diagnostics.highlightedCodeBlocks}/${expectedStats.highlightedCodeBlocks}`);
-    }
-    if (diagnostics.overflow.length) {
-      console.warn(`警告：检测到 ${diagnostics.overflow.length} 个可能横向溢出的元素`);
-      for (const item of diagnostics.overflow.slice(0, 5)) console.warn(`  ${item.tag}: ${item.text}`);
-    }
-
-    await page.emulateMediaType('print');
+    const layout = await page.evaluate(layoutPage, { profile, width, height, diagram, orientation, chapterPages });
+    if (layout.errors.length) throw new Error(layout.errors.join('\n'));
+    const manifest = await page.evaluate(collectManifest, layout.wholeTables, stats.tocLinkCount);
+    manifest.literalMath = options.math === 'off';
+    if (manifest.highlighted !== generated.highlightStats.highlightedCodeBlocks) throw new Error('代码高亮数量不一致');
+    const footer = '<div style="font:8.5pt Arial,Microsoft YaHei;color:#63798c;display:flex;justify-content:space-between;width:100%;padding:0 ' +
+      margins.right + 'mm 0 ' + margins.left + 'mm"><span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:80%">' +
+      escapeHtml(title) + '</span><span><span class="pageNumber"></span> / <span class="totalPages"></span></span></div>';
     await page.pdf({
-      path: tempPdf,
-      format: CONFIG.page.format,
-      margin: CONFIG.page.margin,
-      printBackground: true,
+      path, format: 'A4', printBackground: true, preferCSSPageSize: true,
       displayHeaderFooter: options.headerFooter === 'on',
-      headerTemplate: `<div style="font-size:8pt;color:#64748b;width:100%;text-align:center;padding:0 40px;">${escapeHtml(title)}</div>`,
-      footerTemplate: '<div style="font-size:8pt;color:#64748b;width:100%;text-align:center;padding:0 40px;">第 <span class="pageNumber"></span> / <span class="totalPages"></span> 页</div>',
-      preferCSSPageSize: true,
+      margin: Object.fromEntries(Object.entries(margins).map(([k, v]) => [k, v + 'mm'])),
+      headerTemplate: '<span></span>', footerTemplate: footer,
     });
-    if (!existsSync(tempPdf) || statSync(tempPdf).size === 0) throw new Error('Puppeteer 未生成有效 PDF');
-
-    const sourceForFinal = options.watermark || options.ownerPasswordEnv ? processedPdf : tempPdf;
-    if (sourceForFinal === processedPdf) postprocessPdf(tempPdf, processedPdf, options);
-    const finalized = finalizePdf(sourceForFinal, outputPath);
-    return {
-      ...finalized,
-      bytes: statSync(finalized.path).size,
-      svgCount: diagnostics.svgCount,
-      mermaidCount: diagnostics.mermaidCount,
-      internalLinkCount: diagnostics.internalLinkCount,
-      highlightedCodeBlocks: diagnostics.highlightedCodeBlocks,
-      highlightTokenCount: diagnostics.highlightTokenCount,
-      overflowWarnings: diagnostics.overflow,
-    };
+    const resources = Array.from(assets, ([path, hash]) => ({ path, hash }));
+    return { manifest, warnings: layout.warnings, profile, resources };
   } finally {
-    if (browser) await browser.close();
-    await new Promise((resolvePromise) => server.close(resolvePromise));
-    for (const temporary of [tempPdf, processedPdf]) {
-      if (existsSync(temporary)) {
-        try { unlinkSync(temporary); } catch { /* best effort */ }
-      }
-    }
+    try { if (browser) await browser.close(); }
+    finally { server.closeAllConnections(); await new Promise(done => server.close(done)); }
   }
 }
 
 async function main() {
-  const parsed = parseArgs(process.argv.slice(2));
-  if (parsed.help) {
+  const { help, positional, options } = parseArgs(process.argv.slice(2));
+  if (help || !positional.length) {
     printUsage();
+    if (!help) process.exitCode = 1;
     return;
   }
-  if (parsed.positional.length === 0) {
-    printUsage();
-    process.exitCode = 1;
-    return;
-  }
-
-  const inputPath = resolve(parsed.positional[0]);
-  if (!existsSync(inputPath) || !statSync(inputPath).isFile()) throw new Error(`文件不存在：${inputPath}`);
-  if (extname(inputPath).toLowerCase() !== '.md') throw new Error(`输入文件必须是 .md：${inputPath}`);
-
-  const sourceStatBefore = statSync(inputPath);
-  const source = readFileSync(inputPath, 'utf8');
-  const title = extractTitle(source, inputPath);
-  const prepared = prepareMarkdown(source, parsed.options);
-
-  let outputPath;
-  if (parsed.positional[1]) {
-    outputPath = resolve(parsed.positional[1]);
-  } else {
-    const outputDir = parsed.options.dateFolder ? join(dirname(inputPath), todayLocal()) : dirname(inputPath);
-    outputPath = join(outputDir, `${basename(inputPath, extname(inputPath))}.pdf`);
-  }
-  if (extname(outputPath).toLowerCase() !== '.pdf') throw new Error(`输出文件必须是 .pdf：${outputPath}`);
-
-  console.log(`读取文件：${inputPath}`);
-  console.log(`文档标题：${title}`);
-  console.log(`文档行数：${prepared.stats.lineCount}`);
-  console.log(`标题：${prepared.stats.headingCount} 个`);
-  console.log(`围栏代码：${prepared.stats.fencedBlockCount} 个`);
-  console.log(`Mermaid：${prepared.stats.mermaidCount} 个`);
-  console.log(`公式：块级 ${prepared.stats.displayMathCount} 个，行内 ${prepared.stats.inlineMathCount} 个`);
-  console.log(`目录：${prepared.stats.tocPresent ? (prepared.stats.tocAdded ? '已临时添加' : '已有') : '无'}`);
-  if (prepared.stats.repairCount) console.log(`Markdown 安全修复：${prepared.stats.repairCount} 行`);
-  if (prepared.stats.remainingStrongSpacing.length) {
-    console.warn(`警告：仍有 ${prepared.stats.remainingStrongSpacing.length} 行疑似加粗空格问题，请结合原文检查`);
-  }
-
-  const nonce = crypto.randomBytes(16).toString('base64');
-  const generated = generateHtml(prepared, title, parsed.options, nonce);
-  const renderStats = { ...prepared.stats, ...generated.highlightStats };
-  console.log(`代码高亮：${generated.highlightStats.highlightedCodeBlocks}/${generated.highlightStats.codeBlockCount} 个代码块`);
-  if (generated.highlightStats.autoDetectedCodeBlocks) {
-    console.log(`自动识别语言：${generated.highlightStats.autoDetectedCodeBlocks} 个代码块`);
-  }
-  if (generated.highlightStats.unknownLanguages.length) {
-    console.warn(`警告：未识别的代码语言将按纯文本渲染：${generated.highlightStats.unknownLanguages.join(', ')}`);
-  }
-  console.log('正在生成 PDF...');
-  const result = await generatePdf(generated.html, inputPath, outputPath, title, parsed.options, renderStats);
-
-  const sourceStatAfter = statSync(inputPath);
-  if (sourceStatAfter.size !== sourceStatBefore.size || sourceStatAfter.mtimeMs !== sourceStatBefore.mtimeMs) {
-    throw new Error('源 Markdown 在转换期间发生变化，已停止交付，请重新执行');
-  }
-
-  console.log('\nPDF 生成成功');
-  console.log(`输出文件：${result.path}`);
-  console.log(`文件大小：${result.bytes} bytes`);
-  console.log(`Mermaid SVG：${result.svgCount}/${result.mermaidCount}`);
-  console.log(`公式：${prepared.stats.displayMathCount + prepared.stats.inlineMathCount} 个`);
-  console.log(`目录内部链接：${result.internalLinkCount} 个`);
-  console.log(`代码高亮：${result.highlightedCodeBlocks} 个代码块，${result.highlightTokenCount} 个着色片段`);
-  console.log(`水印：${parsed.options.watermark ? parsed.options.watermark : '无'}`);
-  console.log(`加密：${parsed.options.ownerPasswordEnv ? 'AES-256 所有者密码' : '无'}`);
-  if (result.warning) console.warn(result.warning);
+  const input = resolve(positional[0]);
+  if (extname(input).toLowerCase() !== '.md' || !statSync(input).isFile()) throw new Error('输入必须为 Markdown 文件');
+  const outputDir = options.dateFolder ? join(dirname(input), todayLocal()) : dirname(input);
+  const stem = basename(input, extname(input));
+  const output = positional[1] ? resolve(positional[1]) : join(outputDir, stem + '.pdf');
+  if (extname(output).toLowerCase() !== '.pdf') throw new Error('输出文件必须是 .pdf');
+  const bytes = readFileSync(input);
+  const source = sourceSnapshot(input, bytes);
+  await deliver(source, output, options, async path => {
+    const original = bytes.toString('utf8');
+    const prepared = prepareMarkdown(original, options);
+    const { stats } = prepared;
+    options.profile = selectProfile(original, stats, options.profile);
+    const title = prepared.title || stem;
+    const generated = generateHtml(prepared, title, options, crypto.randomBytes(16).toString('base64'));
+    if (options.verbose) console.log(JSON.stringify({ ...stats, ...generated.highlightStats, htmlBytes: Buffer.byteLength(generated.html) }));
+    if (stats.remainingStrongSpacing.length) console.warn('请复核原文加粗标记，行号：' + stats.remainingStrongSpacing.join(', '));
+    if (generated.highlightStats.unknownLanguages.length) console.warn('未识别语言，按原文展示：' + generated.highlightStats.unknownLanguages.join(', '));
+    return generatePdf(generated, input, path, title, options, stats);
+  });
 }
 
-main().catch((error) => {
-  console.error(`错误：${error.message || error}`);
-  process.exit(1);
+main().catch(error => {
+  console.error('错误：' + (error.message || String(error)));
+  process.exitCode = 1;
 });

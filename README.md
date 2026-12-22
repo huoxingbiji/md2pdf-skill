@@ -1,6 +1,6 @@
 # md2pdf Skill
 
-[![Version](https://img.shields.io/badge/version-1.2.0-1b4965)](https://github.com/huoxingbiji/md2pdf-skill/releases/tag/v1.2.0)
+[版本记录](CHANGELOG.md)
 [![CI](https://github.com/huoxingbiji/md2pdf-skill/actions/workflows/ci.yml/badge.svg)](https://github.com/huoxingbiji/md2pdf-skill/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
@@ -48,10 +48,11 @@ flowchart LR
   B --> C[目录 / 公式 / 代码 / Mermaid 渲染]
   C --> D[Chrome 或 Edge 打印为 PDF]
   D --> E{需要保护?}
-  E -- 否 --> F[正式 PDF]
+  E -- 否 --> F[候选 PDF]
   E -- 水印或权限 --> G[Python 后处理]
   G --> F
-  F --> H[页面渲染与 QA]
+  F --> H[自动质检及可选视觉复核]
+  H --> I[复查源文件并交付]
 ```
 
 ## 快速开始
@@ -60,7 +61,7 @@ flowchart LR
 
 - Node.js `22.12.0` 或更高版本，推荐 Node.js 24；
 - Chrome、Edge，或由 Puppeteer 安装的兼容浏览器；
-- Python 3.11 或更高版本：仅水印、权限保护和 QA 脚本需要；
+- Python 3.11 或更高版本用于默认质检、水印和权限保护，视觉预览及端到端测试需 Poppler；
 - Windows、macOS 或 Linux。
 
 ### 下载和安装
@@ -72,7 +73,7 @@ npm ci
 python -m pip install -r requirements.txt
 ```
 
-如果只需要基础 Markdown → PDF，不使用水印、权限保护和 Python QA，可以暂不安装 `requirements.txt` 中的依赖。
+普通命令默认核对候选 PDF 后再写入目标。仅做临时预览且无 Python 环境时可使用 `--qa off` 输出到新文件。推荐使用 [两步复核流程](docs/CLI.md) 检查图表和分页再替换正式件。
 
 ### 生成第一份 PDF
 
@@ -86,7 +87,7 @@ node convert.mjs "example.md" "example.pdf" --toc off
 node convert.mjs "example.md" "example.pdf" --toc on
 ```
 
-转换日志会报告标题、代码块、Mermaid、公式、目录链接、高亮片段、水印和加密状态。
+默认只报告版式、页数、结果和异常。`--verbose` 可查看文档结构和加载情况。
 
 ## 作为 Codex Skill 使用
 
@@ -236,6 +237,9 @@ md2pdf-skill/
 ├── convert.mjs                 Markdown → PDF 主转换器
 ├── mermaid.min.js              离线 Mermaid 浏览器构建
 ├── scripts/
+│   ├── markdown.mjs           解析和标记保护
+│   ├── layout.mjs             版式与打印测量
+│   ├── delivery.mjs           预览与交付
 │   ├── postprocess_pdf.py      水印和权限后处理
 │   ├── qa_pdf.py               PDF 页面与链接质检
 │   └── smoke_test.mjs          跨平台冒烟测试
